@@ -1,0 +1,292 @@
+---
+title: "STAT 4214 Mini Project"
+author: "Thandie Anim-Offei"
+format: pdf
+editor: visual
+---
+
+# Introduction
+
+The butterfly dataset gives an opportunity to monitor the population characteristics of the alpine butterfly Parnassius smintheus across different meadows in Alberta, Canada. I want to understand how seasonal weather variations drive the population changes from year to year, so my goals are to identify the weather factors that affect the butterflies’ population size, build predictive models to forecast future counts, and see how my models stand when compared to the actual population count of the butterflies in 2015, and a holdout meadow.
+
+Counts of population were very right-skewed. Warmer temperatures usually increased population, but the factor of weather did not explain much on its own. Once last year's count was added to a prediction, it really helped, and is shown through Model 3 having the lowest AIC, strongest accuracy predicting 2015, and the strongest accuracy predicting 2015.
+
+
+```{r}
+dat <- read.csv("butterfly.csv")
+head(dat[, 1:6])
+
+dat_2015 <- read.csv("butterfly_pred.csv")
+head(dat_2015)
+```
+# Exploratory Data Analysis
+
+The dataset holds information for 11 meadows, all ranging in size from the years of 1995 to 2014. The 2015 dataset holds the population count for all the meadows from just that year. From 1995 to 2015, Nt ranges from 0 to 803.7 with a mean of 68.44, a medium of 24.45, and a standard deviation of 106.31. Population count varies by size as larger meadows, like M, continue to have larger populations (M has a mean of 212.27).  Smaller meadows, such as N, have very little, and sometimes zero. Nt is very right-skewed, causing the decision of transforming it with log(Nt + 1). The transformation stabilizes the spread.
+```{r}
+table(dat$meada)
+
+summary(dat$Nt)
+sd(dat$Nt)
+
+meadow_mean <- aggregate(Nt ~ meada, data = dat, FUN = mean)
+meadow_sd   <- aggregate(Nt ~ meada, data = dat, FUN = sd)
+meadow_med  <- aggregate(Nt ~ meada, data = dat, FUN = median)
+meadow_min  <- aggregate(Nt ~ meada, data = dat, FUN = min)
+meadow_max  <- aggregate(Nt ~ meada, data = dat, FUN = max)
+
+meadow_summary <- Reduce(function(x, y) merge(x, y, by = "meada"),
+                         list(meadow_mean, meadow_sd, meadow_med, meadow_min, meadow_max))
+names(meadow_summary) <- c("meada", "mean_Nt", "sd_Nt", "median_Nt", "min_Nt", "max_Nt")
+meadow_summary <- meadow_summary[order(-meadow_summary$mean_Nt), ]
+print(meadow_summary, row.names = FALSE)
+
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+hist(dat$Nt, breaks = 25, col = "blue", 
+     main = "Raw Nt", xlab = "Nt")
+hist(log1p(dat$Nt), breaks = 25, col = "blue", 
+     main = "log(Nt + 1)", xlab = "log1p(Nt)")
+par(mfrow = c(1, 1))
+```
+
+Looking at each meadow individually shows stark ups and downs across the Alberta landscape (the peaks around 1999 to 2001 and 2007 to 2008 and the declines that followed). It shows signs of patterns due to regional weather.
+
+```{r}
+meadows <- sort(unique(dat$meada))
+par(mfrow = c(3, 4), mar = c(3.5, 3.5, 2, 1))
+
+for (m in meadows) {
+  sub_df <- dat[dat$meada == m, ]
+  sub_df <- sub_df[order(sub_df$year), ]
+  plot(sub_df$year, sub_df$Nt, type = "b", pch = 19, cex = 0.7,
+       col = "red", main = paste("Meadow:", m),
+       xlab = "Year", ylab = "Nt")
+}
+par(mfrow = c(1, 1))
+```
+
+To dive into the 72 weather predictors, I checked their pairwise correlations with log(Nt + 1). Metrics from November had the strongest positive associations (r was approximately 0.28), while March’s mean temperature, and June’s extreme minimum temperature had the strongest negative associations. To avoid col-linearity, I avoided putting multiple temperature summaries from the same month into the same model.
+
+```{r}
+log_nt <- log1p(dat$Nt)
+
+weather_cols <- setdiff(names(dat), c("year", "meada", "Nt"))
+
+cors <- numeric(length(weather_cols))
+names(cors) <- weather_cols
+
+for (i in seq_along(weather_cols)) {
+  col_name <- weather_cols[i]
+  cors[i] <- cor(dat[[col_name]], log_nt)
+}
+
+ord <- order(abs(cors), decreasing = TRUE)
+top_cors <- cors[ord]
+
+round(head(top_cors, 15), 3)
+```
+
+```{r}
+cand_vars <- c("novmean", "novmeanmax", "novmeanmin",
+               "marmean", "marmeanmin", "junextmin", "maxsnow")
+
+round(cor(dat[, cand_vars]), 2)
+
+
+pairs(dat[, cand_vars], pch = 19, cex = 0.5)
+```
+
+```{r}
+top10 <- head(top_cors, 10)
+
+par(mar = c(4, 8, 3, 2))
+barplot(rev(top10),
+        horiz = TRUE,
+        las = 1,
+        col = ifelse(rev(top10) >= 0, "blue", "red"),
+        xlab = "Correlation with log(Nt + 1)",
+        main = "Top 10 Weather Correlations with log(Nt + 1)")
+abline(v = 0, lty = 2)
+par(mar = c(5, 4, 4, 2) + 0.1)
+```
+
+# Data Analysis
+
+To ensure that every predictor precedes the August census, the weather data was shifted ahead by one year so that climate from August t - 1 through July t predicts Nt, causing 19 aligned years from 1996 to 2014, plus 2015 forecasts driven by 2014 weather. I also built log_nt_lag1 to account for the precious year’s population count.
+
+To evaluate how well my models predict a site, I held out all Meadow O observations, and fit the models using the rest. I chose Meadow O because it sits in the middle in comparison to the rest with a mean of 31.25, has low years, and a strong peak. I excluded factor(meada) from model 1 to model 4, and used log_nt_lag1 to find the baseline site scale. I did that because a held out meadow has no estimated fixed effect in train_dat. Models are judged using AIC for the linear models, and root mean squared error across the training set, held-out Meadow O and 2015.
+
+```{r}
+dat <- read.csv("butterfly.csv", stringsAsFactors = FALSE)
+dat_2015 <- read.csv("butterfly_pred.csv", stringsAsFactors = FALSE)
+
+weather_cols <- setdiff(names(dat), c("year", "meada", "Nt"))
+w_by_yr <- dat[dat$meada == dat$meada[1], c("year", weather_cols)]
+w_by_yr <- w_by_yr[order(w_by_yr$year), ]
+w_by_yr$target_year <- w_by_yr$year + 1
+w_by_yr$year <- NULL
+
+dat <- dat[order(dat$meada, dat$year), ]
+dat$Nt_lag1 <- NA
+for (i in 2:nrow(dat)) {
+  if (dat$meada[i] == dat$meada[i - 1]) {
+    dat$Nt_lag1[i] <- dat$Nt[i - 1]
+  }
+}
+
+dat_sub <- dat[dat$year >= 1996, c("year", "meada", "Nt", "Nt_lag1")]
+dat_mod <- merge(dat_sub, w_by_yr, by.x = "year", by.y = "target_year")
+dat_mod$log_nt <- log1p(dat_mod$Nt)
+dat_mod$log_nt_lag1 <- log1p(dat_mod$Nt_lag1)
+
+w_2014 <- w_by_yr[w_by_yr$target_year == 2015, weather_cols, drop = FALSE]
+nt_2014 <- dat[dat$year == 2014, c("meada", "Nt")]
+names(nt_2014)[2] <- "Nt_lag1"
+
+dat_15 <- merge(dat_2015, nt_2014, by = "meada")
+dat_15$log_nt_lag1 <- log1p(dat_15$Nt_lag1)
+for (col in weather_cols) {
+  dat_15[[col]] <- w_2014[[col]]
+}
+
+test_meadow <- "O"
+train_dat <- dat_mod[dat_mod$meada != test_meadow, ]
+holdout_dat <- dat_mod[dat_mod$meada == test_meadow, ]
+
+rmse <- function(actual, pred) sqrt(mean((actual - pred)^2))
+```
+
+I don’t have much experience or knowledge about butterflies, but it felt right to assume that in warmer months (May, June, July) , there would be more growth, meaning a boost in population in August, which was my a priori hypothesis. Deeper May snow would delay spring activity and lower counts. In my first model, maymean is positive and statistically significant with a p of 0.0022. That supports the importance of warmth in the spring, and in contrast, junemean, julmean, and maysnow were not significant. Weather alone doesn’t explain a lot of the overall variance (R^2 adj = 0.035). Due to the fact that all meadows share the same weather values for a chosen year, Model 1 predicts a flat 23 for every meadow in 2015, resulting in a high RMSE of 229.43 for 2015.
+```{r}
+m1 <- lm(log_nt ~ maymean + junmean + julmean + maysnow, data = train_dat)
+summary(m1)
+
+p1_in <- pmax(0, expm1(predict(m1, newdata = train_dat)))
+p1_ho <- pmax(0, expm1(predict(m1, newdata = holdout_dat)))
+p1_15 <- pmax(0, expm1(predict(m1, newdata = dat_15)))
+
+c(AIC = AIC(m1),
+  InSample_RMSE = rmse(train_dat$Nt, p1_in),
+  Holdout_RMSE = rmse(holdout_dat$Nt, p1_ho),
+  Pred2015_RMSE = rmse(dat_15$Nt, p1_15))
+```
+
+Model 2 holds onto model 1’s growing season variables and adds log_nt_lag1 as an AR(1) predictor to capture the year to year lag. Adding log_nt_lag1 transforms the fit, increasing R^2 to 0.67, dropping the AIC to 563.4, and dropping the RMSE to 172.29 for 2015. May’s mean temperature proceeds to still be positive, and maysnow shows a borderline positive effect.
+
+```{r}
+m2 <- lm(log_nt ~ log_nt_lag1 + maymean + junmean + julmean + maysnow, data = train_dat)
+summary(m2)
+
+p2_in <- pmax(0, expm1(predict(m2, newdata = train_dat)))
+p2_ho <- pmax(0, expm1(predict(m2, newdata = holdout_dat)))
+p2_15 <- pmax(0, expm1(predict(m2, newdata = dat_15)))
+
+c(AIC = AIC(m2),
+  InSample_RMSE = rmse(train_dat$Nt, p2_in),
+  Holdout_RMSE = rmse(holdout_dat$Nt, p2_ho),
+  Pred2015_RMSE = rmse(dat_15$Nt, p2_15))
+```
+
+To check whether other seasonal weather cues add predictive value once prior abundance is accounted for, M3 begins with log_nt_lag1 and 9 weather predictors, maymean, junmean, julmean, maysnow, novmean, marmean, junextmin, maxsnow, Datesnowmelt. It then applies backward stepwise selection (step(..., trace = 0)) to drop variables that do not minimize AIC. The resulting model keeps log_nt_lag1, maymean, maysnow, novmean, junextmin, and Datesnowmelt, improving adjusted R^2 to 0.755 and lowering AIC to 507.5. In this fit, 1og_nt_lag1 (Beta_hat  =0.850) and maymean (Beta_hat   	= 0.348) have positive effects, while novmean (6 = -0.238), junextmin (Beta_hat=-0.133), and Datesnowmelt (Beta_hat = -0.032) have negative effects. Out-of-sample, M3 achieves a held-out Meadow o RMSE of 50.26 and cuts 2015 forecast error nearly in half to 97.19.
+```{r}
+m3_full <- lm(log_nt ~ log_nt_lag1 + maymean + junmean + julmean + maysnow +
+                novmean + marmean + junextmin + maxsnow + Datesnowmelt,
+              data = train_dat)
+m3 <- step(m3_full, trace = 0)
+summary(m3)
+
+p3_in <- pmax(0, expm1(predict(m3, newdata = train_dat)))
+p3_ho <- pmax(0, expm1(predict(m3, newdata = holdout_dat)))
+p3_15 <- pmax(0, expm1(predict(m3, newdata = dat_15)))
+
+c(AIC = AIC(m3),
+  InSample_RMSE = rmse(train_dat$Nt, p3_in),
+  Holdout_RMSE = rmse(holdout_dat$Nt, p3_ho),
+  Pred2015_RMSE = rmse(dat_15$Nt, p3_15))
+```
+
+Model 4 is a general linear regression model with log links and the same predictors from model 3. Model 4 computes the lowest RMSE alongside competitive errors on Meadow O and 2015. Unfortunately, there are signs of over-disposition due to the fact that the residual deviance exceeds the residual degrees of freedom.
+
+```{r}
+#| warning: false
+m4 <- glm(Nt ~ log_nt_lag1 + maymean + novmean + junextmin + Datesnowmelt,
+          family = poisson, data = train_dat)
+summary(m4)
+
+p4_in <- predict(m4, newdata = train_dat, type = "response")
+p4_ho <- predict(m4, newdata = holdout_dat, type = "response")
+p4_15 <- predict(m4, newdata = dat_15, type = "response")
+
+c(AIC = AIC(m4),
+  InSample_RMSE = rmse(train_dat$Nt, p4_in),
+  Holdout_RMSE = rmse(holdout_dat$Nt, p4_ho),
+  Pred2015_RMSE = rmse(dat_15$Nt, p4_15))
+```
+
+It is clear that prior year counts greatly increase model accuracy in forecasting. Model 1 is not able to differentiate between meadow sizes, and outputs a baseline 23 for all places in the 2015 year. In model 2 log_nt_lag1 was added, and model 3 and 4 both included broader fall, early summer, and snow melt predictors, causing an RSME of under 100. Model 3 lead had the lowest AIC and 2015 RMSE, making it the best model choice. Model 4’s RMSE trailed just a little behind with an RMSE OF 99.22. Even though mid- count populations were forecasted decently, both Models 3 and 4 still undercounted for the largest 2015 peaks in meadows M and G. M’s largest peak was 655.4, while its predicted was for model 3 was 452.5, and for model 4 was 417.8. G’s actual was 326.7, model 3 predicted 138 and model 4 predicted 148.8.
+```{r}
+model_comparison <- data.frame(
+  Model = c(
+    "M1: A Priori (Option 2 Weather)",
+    "M2: A Priori + AR(1)",
+    "M3: Stepwise AIC (AR(1) + Weather)",
+    "M4: Poisson GLM (Log Link)"
+  ),
+  AIC = round(c(AIC(m1), AIC(m2), AIC(m3), NA), 1),
+  InSample_RMSE = round(c(
+    rmse(train_dat$Nt, p1_in),
+    rmse(train_dat$Nt, p2_in),
+    rmse(train_dat$Nt, p3_in),
+    rmse(train_dat$Nt, p4_in)
+  ), 2),
+  Holdout_O_RMSE = round(c(
+    rmse(holdout_dat$Nt, p1_ho),
+    rmse(holdout_dat$Nt, p2_ho),
+    rmse(holdout_dat$Nt, p3_ho),
+    rmse(holdout_dat$Nt, p4_ho)
+  ), 2),
+  Pred2015_RMSE = round(c(
+    rmse(dat_15$Nt, p1_15),
+    rmse(dat_15$Nt, p2_15),
+    rmse(dat_15$Nt, p3_15),
+    rmse(dat_15$Nt, p4_15)
+  ), 2)
+)
+
+print(model_comparison, row.names = FALSE)
+
+pred_2015_check <- data.frame(
+  meada = dat_15$meada,
+  Actual_2015 = round(dat_15$Nt, 1),
+  M1_Pred = round(p1_15, 1),
+  M2_Pred = round(p2_15, 1),
+  M3_Pred = round(p3_15, 1),
+  M4_Pred = round(p4_15, 1)
+)
+pred_2015_check <- pred_2015_check[order(-pred_2015_check$Actual_2015), ]
+print(pred_2015_check, row.names = FALSE)
+
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+plot(dat_15$Nt, p3_15, pch = 19, col = "blue",
+     xlab = "Actual 2015 Nt", ylab = "Predicted 2015 Nt",
+     main = "2015: Stepwise LM (M3)")
+abline(0, 1, lty = 2, col = "red")
+
+plot(dat_15$Nt, p4_15, pch = 19, col = "green",
+     xlab = "Actual 2015 Nt", ylab = "Predicted 2015 Nt",
+     main = "2015: Poisson GLM (M4)")
+abline(0, 1, lty = 2, col = "red")
+par(mfrow = c(1, 1))
+```
+
+# Conclusions
+Log_nt_lag1 (the prior year’s population size) is the strongest predictor of current counts while seasonal weather patterns shape the change around that predictor. Warm May temperatures support higher August abundance, while warmer November temperatures, and snowmelt are related to smaller counts.
+
+My a priori hypothesis of warmer temperatures and snow melting was partially correct. Warm May temperatures had a clear positive effect, but June temperatures, July temperatures, and May snow depth contributed little in comparison to May warmth and prior years.
+
+The recommended model is Model 3, which was a stepwise AIC linear regression on log1p(Nt). Its AIC was the lowest with a score of 507.5, had a string generalization to the held out meadow O, with an RMSE of 50.26, and had the lowest 2915 forecast error, RMSE = 97.29 without the severe overdispersion as shown in Model 4.
+
+Due to all models sharing the same regional weather each year, those kinds of predictors cannot explain physical site differences.Possible physical site differences include meadow area, elevation, or population surges
+
+
+
+
